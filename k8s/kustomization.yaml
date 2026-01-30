@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - all.yaml
+  - ingress.yaml
+configMapGenerator:
+  - name: laravel-pages
+    namespace: laravel
+    files:
+      - laravel-pages/index.php
+      - laravel-pages/health.php
+      - laravel-pages/stemdo-logo.png
+generatorOptions:
+  disableNameSuffixHash: true

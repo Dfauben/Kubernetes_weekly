@@ -1,0 +1,393 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: laravel
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: phpmyadmin
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: laravel-pages-pvc
+  namespace: laravel
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mysql-secret
+  namespace: laravel
+type: Opaque
+stringData:
+  MYSQL_ROOT_PASSWORD: rootpass
+  MYSQL_DATABASE: laraveldb
+  MYSQL_USER: laravel
+  MYSQL_PASSWORD: laravelpass
+---
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mysql-client-secret
+  namespace: phpmyadmin
+type: Opaque
+stringData:
+  MYSQL_USER: laravel
+  MYSQL_PASSWORD: laravelpass
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: phpmyadmin-config
+  namespace: phpmyadmin
+data:
+  config.user.inc.php: |
+    <?php
+    $cfg['Servers'][1]['auth_type'] = 'config';
+    $cfg['Servers'][1]['user'] = getenv('PMA_USER') ?: 'laravel';
+    $cfg['Servers'][1]['password'] = getenv('PMA_PASSWORD') ?: 'laravelpass';
+    $cfg['Servers'][1]['host'] = getenv('PMA_HOST') ?: 'mysql.laravel.svc.cluster.local';
+    $cfg['Servers'][1]['port'] = getenv('PMA_PORT') ?: '3306';
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mysql
+  namespace: laravel
+spec:
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mysql
+  template:
+    metadata:
+      labels:
+        app: mysql
+    spec:
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          ports:
+            - containerPort: 3306
+          envFrom:
+            - secretRef:
+                name: mysql-secret
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: laravel
+spec:
+  type: ClusterIP
+  selector:
+    app: mysql
+  ports:
+    - port: 3306
+      targetPort: 3306
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: laravel
+  namespace: laravel
+spec:
+  strategy:
+    type: Recreate
+  replicas: 2
+  selector:
+    matchLabels:
+      app: laravel
+  template:
+    metadata:
+      labels:
+        app: laravel
+    spec:
+      initContainers:
+        - name: laravel-init
+          image: bitnami/laravel:latest
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -e
+              connected=0
+              for i in $(seq 1 120); do
+                php -r 'new PDO("mysql:host=".getenv("DB_HOST").";port=".getenv("DB_PORT").";dbname=".getenv("DB_DATABASE"), getenv("DB_USERNAME"), getenv("DB_PASSWORD"));' >/dev/null 2>&1 && connected=1 && break
+                sleep 2
+              done
+              if [ "$connected" -ne 1 ]; then
+                echo "MySQL no disponible tras 240s. Abortando init."
+                exit 1
+              fi
+              cp -r /opt/bitnami/laravel/. /app
+              mkdir -p /app/public /app/public/assets
+              if [ -f /seed/laravel-pages/index.php ]; then
+                cp /seed/laravel-pages/index.php /app/public/index.php
+              fi
+              if [ -f /seed/laravel-pages/health.php ]; then
+                cp /seed/laravel-pages/health.php /app/public/health.php
+              fi
+              if [ -f /seed/laravel-pages/stemdo-logo.png ]; then
+                cp /seed/laravel-pages/stemdo-logo.png /app/public/assets/stemdo-logo.png
+              fi
+              touch /app/public/.seeded
+              if [ ! -f /app/.env ] && [ -f /app/.env.example ]; then
+                cp /app/.env.example /app/.env
+              fi
+              if [ -f /app/.env ]; then
+                sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' /app/.env
+                sed -i 's/^DB_HOST=.*/DB_HOST=mysql.laravel.svc.cluster.local/' /app/.env
+                sed -i 's/^DB_PORT=.*/DB_PORT=3306/' /app/.env
+                sed -i 's/^DB_DATABASE=.*/DB_DATABASE=laraveldb/' /app/.env
+                sed -i 's/^DB_USERNAME=.*/DB_USERNAME=laravel/' /app/.env
+                sed -i 's/^DB_PASSWORD=.*/DB_PASSWORD=laravelpass/' /app/.env
+              fi
+              cd /app
+              php artisan key:generate --ansi
+              php artisan migrate --force
+              cat <<'PHP' >/tmp/seed.php
+              <?php
+              $host = getenv('DB_HOST');
+              $port = getenv('DB_PORT');
+              $db = getenv('DB_DATABASE');
+              $user = getenv('DB_USERNAME');
+              $pass = getenv('DB_PASSWORD');
+              $pdo = new PDO("mysql:host={$host};port={$port};dbname={$db}", $user, $pass, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION
+              ]);
+              $count = (int) $pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+              if ($count === 0) {
+                $pdo->exec("INSERT INTO users (name,email,password,created_at,updated_at) VALUES
+                  ('Ada Lovelace','ada@example.com','secret',NOW(),NOW()),
+                  ('Linus Torvalds','linus@example.com','secret',NOW(),NOW()),
+                  ('Grace Hopper','grace@example.com','secret',NOW(),NOW()),
+                  ('Dennis Ritchie','dennis@example.com','secret',NOW(),NOW()),
+                  ('Ken Thompson','ken@example.com','secret',NOW(),NOW()),
+                  ('Barbara Liskov','barbara@example.com','secret',NOW(),NOW()),
+                  ('Alan Turing','alan@example.com','secret',NOW(),NOW()),
+                  ('Edsger Dijkstra','edsger@example.com','secret',NOW(),NOW())
+                ");
+              }
+              PHP
+              php /tmp/seed.php
+          env:
+            - name: DB_HOST
+              value: mysql.laravel.svc.cluster.local
+            - name: DB_PORT
+              value: "3306"
+            - name: DB_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_DATABASE
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_PASSWORD
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: laravel-app
+              mountPath: /app
+            - name: laravel-pages-pvc
+              mountPath: /app/public
+            - name: laravel-pages-seed
+              mountPath: /seed/laravel-pages
+              readOnly: true
+      containers:
+        - name: laravel
+          image: bitnami/laravel:latest
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              cd /app
+              php artisan serve --host=0.0.0.0 --port=8000
+          ports:
+            - containerPort: 8000
+          env:
+            - name: DB_HOST
+              value: mysql.laravel.svc.cluster.local
+            - name: DB_PORT
+              value: "3306"
+            - name: DB_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_DATABASE
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_PASSWORD
+            - name: LARAVEL_DATABASE_HOST
+              value: mysql.laravel.svc.cluster.local
+            - name: LARAVEL_DATABASE_PORT_NUMBER
+              value: "3306"
+            - name: LARAVEL_DATABASE_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_DATABASE
+            - name: LARAVEL_DATABASE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_USER
+            - name: LARAVEL_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: MYSQL_PASSWORD
+          volumeMounts:
+            - name: laravel-app
+              mountPath: /app
+            - name: laravel-pages-pvc
+              mountPath: /app/public
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: laravel-app
+          emptyDir: {}
+        - name: laravel-pages-pvc
+          persistentVolumeClaim:
+            claimName: laravel-pages-pvc
+        - name: laravel-pages-seed
+          configMap:
+            name: laravel-pages
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: laravel
+  namespace: laravel
+spec:
+  selector:
+    app: laravel
+  ports:
+    - port: 80
+      targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: phpmyadmin
+  namespace: phpmyadmin
+spec:
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      app: phpmyadmin
+  template:
+    metadata:
+      labels:
+        app: phpmyadmin
+    spec:
+      containers:
+        - name: phpmyadmin
+          image: phpmyadmin:latest
+          ports:
+            - containerPort: 80
+          env:
+            - name: PMA_HOST
+              value: mysql.laravel.svc.cluster.local
+            - name: PMA_PORT
+              value: "3306"
+            - name: PMA_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-client-secret
+                  key: MYSQL_USER
+            - name: PMA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-client-secret
+                  key: MYSQL_PASSWORD
+          volumeMounts:
+            - name: phpmyadmin-config
+              mountPath: /etc/phpmyadmin/config.user.inc.php
+              subPath: config.user.inc.php
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+      volumes:
+        - name: phpmyadmin-config
+          configMap:
+            name: phpmyadmin-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: phpmyadmin
+  namespace: phpmyadmin
+spec:
+  selector:
+    app: phpmyadmin
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: laravel-quota
+  namespace: laravel
+spec:
+  hard:
+    requests.cpu: "1500m"
+    limits.cpu: "3000m"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: phpmyadmin-quota
+  namespace: phpmyadmin
+spec:
+  hard:
+    requests.cpu: "200m"
+    limits.cpu: "500m"
